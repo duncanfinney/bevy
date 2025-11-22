@@ -687,10 +687,7 @@ pub fn prepare_meshlet_per_frame_resources(
         );
         let visibility_buffer_changed = existing_resources
             .map(|res| {
-                res.visibility_buffer
-                    .default_view
-                    .id()
-                    != visibility_buffer.default_view.id()
+                res.visibility_buffer.default_view.id() != visibility_buffer.default_view.id()
             })
             .unwrap_or(true);
         bind_groups_dirty |= visibility_buffer_changed;
@@ -856,18 +853,21 @@ pub fn prepare_meshlet_per_frame_resources(
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
         bind_groups_dirty |= created;
-        reset_hardware_raster_buffer(&render_queue, &visibility_buffer_hardware_raster_indirect_args);
+        reset_hardware_raster_buffer(
+            &render_queue,
+            &visibility_buffer_hardware_raster_indirect_args,
+        );
 
         let depth_pyramid = if let Some(existing) = existing_same_size {
             clone_view_depth_pyramid(&existing.depth_pyramid)
         } else {
             ViewDepthPyramid::new(
-            &render_device,
-            &mut texture_cache,
-            &resource_manager.depth_pyramid_dummy_texture,
+                &render_device,
+                &mut texture_cache,
+                &resource_manager.depth_pyramid_dummy_texture,
                 view_size,
-            "meshlet_depth_pyramid",
-            "meshlet_depth_pyramid_texture_view",
+                "meshlet_depth_pyramid",
+                "meshlet_depth_pyramid_texture_view",
             )
         };
 
@@ -945,7 +945,11 @@ pub fn prepare_meshlet_view_bind_groups(
     meshlet_mesh_manager: Res<MeshletMeshManager>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
-    mut views: Query<(Entity, &mut MeshletViewResources, Option<&MeshletViewBindGroups>)>,
+    mut views: Query<(
+        Entity,
+        &mut MeshletViewResources,
+        Option<&MeshletViewBindGroups>,
+    )>,
     view_uniforms: Res<ViewUniforms>,
     previous_view_uniforms: Res<PreviousViewUniforms>,
     render_device: Res<RenderDevice>,
@@ -1384,4 +1388,3 @@ pub fn prepare_meshlet_view_bind_groups(
         view_resources.bind_groups_dirty = false;
     }
 }
-

@@ -14,6 +14,7 @@ criterion = { version = "0.7.0", features = ["html_reports"] }
 
 [dev-dependencies]
 # Bevy crates
+bevy = { path = ".." }
 bevy_app = { path = "../crates/bevy_app" }
 bevy_ecs = { path = "../crates/bevy_ecs", features = ["multi_threaded"] }
 bevy_math = { path = "../crates/bevy_math" }
@@ -22,9 +23,10 @@ bevy_pbr = { path = "../crates/bevy_pbr", features = ["meshlet_processor"] }
 bevy_reflect = { path = "../crates/bevy_reflect", features = ["functions"] }
 bevy_camera = { path = "../crates/bevy_camera" }
 bevy_mesh = { path = "../crates/bevy_mesh" }
-bevy_asset = { path = "../crates/bevy_asset" }
+bevy_asset = { path = "../crates/bevy_asset", features = ["https"] }
 bevy_render = { path = "../crates/bevy_render" }
 bevy_tasks = { path = "../crates/bevy_tasks" }
+bevy_gltf = { path = "../crates/bevy_gltf" }
 bevy_platform = { path = "../crates/bevy_platform", default-features = false, features = [
   "std",
 ] }
@@ -107,4 +109,9 @@ harness = false
 [[bench]]
 name = "pbr"
 path = "benches/bevy_pbr/main.rs"
+harness = false
+
+[[bench]]
+name = "bevy_end_to_end"
+path = "benches/bevy_end_to_end/main.rs"
 harness = false

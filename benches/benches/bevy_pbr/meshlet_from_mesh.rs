@@ -18,20 +18,17 @@ fn meshlet_from_mesh(c: &mut Criterion) {
 
     for &subdivisions in SUBDIVISIONS {
         let mesh = build_icosphere(subdivisions);
-        group.bench_function(
-            BenchmarkId::from_parameter(subdivisions),
-            move |b| {
-                let mesh_ref: &Mesh = &mesh;
-                b.iter(|| {
-                    let meshlet = MeshletMesh::from_mesh(
-                        black_box(mesh_ref),
-                        MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
-                    )
-                    .expect("meshlet conversion");
-                    black_box(meshlet);
-                });
-            },
-        );
+        group.bench_function(BenchmarkId::from_parameter(subdivisions), move |b| {
+            let mesh_ref: &Mesh = &mesh;
+            b.iter(|| {
+                let meshlet = MeshletMesh::from_mesh(
+                    black_box(mesh_ref),
+                    MESHLET_DEFAULT_VERTEX_POSITION_QUANTIZATION_FACTOR,
+                )
+                .expect("meshlet conversion");
+                black_box(meshlet);
+            });
+        });
     }
 
     group.finish();
@@ -45,4 +42,3 @@ fn build_icosphere(subdivisions: u32) -> Mesh {
 }
 
 criterion_group!(benches, meshlet_from_mesh);
-
