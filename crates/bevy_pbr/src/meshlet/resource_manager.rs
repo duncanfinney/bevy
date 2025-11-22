@@ -21,7 +21,7 @@ use bevy_render::{
     view::{ExtractedView, ViewUniform, ViewUniforms},
 };
 use binding_types::*;
-use core::{iter, mem::size_of};
+use core::mem::size_of;
 
 /// Manages per-view and per-cluster GPU resources for [`MeshletPlugin`](`super::MeshletPlugin`).
 #[derive(Resource)]
@@ -481,6 +481,7 @@ pub struct MeshletViewResources {
     previous_depth_pyramid: TextureView,
     pub material_depth: Option<CachedTexture>,
     pub view_size: UVec2,
+    pub bind_groups_dirty: bool,
     not_shadow_view: bool,
 }
 
@@ -510,19 +511,21 @@ fn get_or_create_buffer(
     label: &'static str,
     size: u64,
     usage: BufferUsages,
-) -> Buffer {
+) -> (Buffer, bool) {
     if let Some(buffer) = existing {
         if buffer.size() >= size {
-            return buffer.clone();
+            return (buffer.clone(), false);
         }
     }
 
-    render_device.create_buffer(&BufferDescriptor {
+    let buffer = render_device.create_buffer(&BufferDescriptor {
         label: Some(label),
         size,
         usage,
         mapped_at_creation: false,
-    })
+    });
+
+    (buffer, true)
 }
 
 fn write_bytes(render_queue: &RenderQueue, buffer: &Buffer, bytes: &[u8]) {
@@ -546,6 +549,14 @@ fn reset_hardware_raster_buffer(render_queue: &RenderQueue, buffer: &Buffer) {
         first_instance: 0,
     };
     write_bytes(render_queue, buffer, args.as_bytes());
+}
+
+fn clone_view_depth_pyramid(pyramid: &ViewDepthPyramid) -> ViewDepthPyramid {
+    ViewDepthPyramid {
+        all_mips: pyramid.all_mips.clone(),
+        mips: pyramid.mips.clone(),
+        mip_count: pyramid.mip_count,
+    }
 }
 
 // TODO: Cache things per-view and skip running this system / optimize this system
@@ -601,6 +612,9 @@ pub fn prepare_meshlet_per_frame_resources(
 
     for (view_entity, view, render_layers, (_, shadow_view), existing_resources) in &views {
         let not_shadow_view = shadow_view.is_none();
+        let view_size = view.viewport.zw();
+        let existing_same_size = existing_resources.filter(|res| res.view_size == view_size);
+        let mut bind_groups_dirty = existing_resources.is_none() || existing_same_size.is_none();
 
         let instance_visibility = instance_manager
             .view_instance_visibility
@@ -610,24 +624,31 @@ pub fn prepare_meshlet_per_frame_resources(
                 buffer.set_label(Some("meshlet_view_instance_visibility"));
                 buffer
             });
-        for (instance_index, (_, layers, not_shadow_caster)) in
-            instance_manager.instances.iter().enumerate()
-        {
-            // If either the layers don't match the view's layers or this is a shadow view
-            // and the instance is not a shadow caster, hide the instance for this view
-            if !render_layers
-                .unwrap_or(&RenderLayers::default())
-                .intersects(layers)
-                || (shadow_view.is_some() && *not_shadow_caster)
-            {
-                let vec = instance_visibility.get_mut();
-                let index = instance_index / 32;
-                let bit = instance_index - index * 32;
-                if vec.len() <= index {
-                    vec.extend(iter::repeat_n(0, index - vec.len() + 1));
-                }
-                vec[index] |= 1 << bit;
+        let requires_visibility_mask = shadow_view.is_some() || render_layers.is_some();
+        if requires_visibility_mask {
+            let vec = instance_visibility.get_mut();
+            let word_count = ((instance_manager.scene_instance_count as usize) + 31) / 32;
+            if vec.len() < word_count {
+                vec.resize(word_count, 0);
+            } else {
+                vec.fill(0);
             }
+
+            for (instance_index, (_, layers, not_shadow_caster)) in
+                instance_manager.instances.iter().enumerate()
+            {
+                let hide_for_layers = render_layers
+                    .map(|view_layers| !view_layers.intersects(layers))
+                    .unwrap_or(false);
+                let hide_for_shadow = shadow_view.is_some() && *not_shadow_caster;
+                if hide_for_layers || hide_for_shadow {
+                    let index = instance_index / 32;
+                    let bit = instance_index - index * 32;
+                    vec[index] |= 1 << bit;
+                }
+            }
+        } else {
+            instance_visibility.get_mut().clear();
         }
         instance_visibility.write_buffer(&render_device, &render_queue);
         let instance_visibility = instance_visibility.buffer().unwrap().clone();
@@ -637,7 +658,7 @@ pub fn prepare_meshlet_per_frame_resources(
             &render_device,
             TextureDescriptor {
                 label: Some("meshlet_dummy_render_target"),
-                size: view.viewport.zw().to_extents(),
+                size: view_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -651,7 +672,7 @@ pub fn prepare_meshlet_per_frame_resources(
             &render_device,
             TextureDescriptor {
                 label: Some("meshlet_visibility_buffer"),
-                size: view.viewport.zw().to_extents(),
+                size: view_size.to_extents(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -664,162 +685,191 @@ pub fn prepare_meshlet_per_frame_resources(
                 view_formats: &[],
             },
         );
+        let visibility_buffer_changed = existing_resources
+            .map(|res| {
+                res.visibility_buffer
+                    .default_view
+                    .id()
+                    != visibility_buffer.default_view.id()
+            })
+            .unwrap_or(true);
+        bind_groups_dirty |= visibility_buffer_changed;
 
-        let second_pass_count = get_or_create_buffer(
+        let (second_pass_count, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.second_pass_count),
             "meshlet_second_pass_count",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &second_pass_count);
 
-        let second_pass_dispatch = get_or_create_buffer(
+        let (second_pass_dispatch, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.second_pass_dispatch),
             "meshlet_second_pass_dispatch",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &second_pass_dispatch);
 
-        let first_bvh_cull_count_front = get_or_create_buffer(
+        let (first_bvh_cull_count_front, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.first_bvh_cull_count_front),
             "meshlet_first_bvh_cull_count_front",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &first_bvh_cull_count_front);
 
-        let first_bvh_cull_dispatch_front = get_or_create_buffer(
+        let (first_bvh_cull_dispatch_front, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.first_bvh_cull_dispatch_front),
             "meshlet_first_bvh_cull_dispatch_front",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &first_bvh_cull_dispatch_front);
 
-        let first_bvh_cull_count_back = get_or_create_buffer(
+        let (first_bvh_cull_count_back, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.first_bvh_cull_count_back),
             "meshlet_first_bvh_cull_count_back",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &first_bvh_cull_count_back);
 
-        let first_bvh_cull_dispatch_back = get_or_create_buffer(
+        let (first_bvh_cull_dispatch_back, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.first_bvh_cull_dispatch_back),
             "meshlet_first_bvh_cull_dispatch_back",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &first_bvh_cull_dispatch_back);
 
-        let second_bvh_cull_count_front = get_or_create_buffer(
+        let (second_bvh_cull_count_front, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.second_bvh_cull_count_front),
             "meshlet_second_bvh_cull_count_front",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &second_bvh_cull_count_front);
 
-        let second_bvh_cull_dispatch_front = get_or_create_buffer(
+        let (second_bvh_cull_dispatch_front, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.second_bvh_cull_dispatch_front),
             "meshlet_second_bvh_cull_dispatch_front",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &second_bvh_cull_dispatch_front);
 
-        let second_bvh_cull_count_back = get_or_create_buffer(
+        let (second_bvh_cull_count_back, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.second_bvh_cull_count_back),
             "meshlet_second_bvh_cull_count_back",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &second_bvh_cull_count_back);
 
-        let second_bvh_cull_dispatch_back = get_or_create_buffer(
+        let (second_bvh_cull_dispatch_back, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.second_bvh_cull_dispatch_back),
             "meshlet_second_bvh_cull_dispatch_back",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &second_bvh_cull_dispatch_back);
 
-        let front_meshlet_cull_count = get_or_create_buffer(
+        let (front_meshlet_cull_count, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.front_meshlet_cull_count),
             "meshlet_front_meshlet_cull_count",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &front_meshlet_cull_count);
 
-        let front_meshlet_cull_dispatch = get_or_create_buffer(
+        let (front_meshlet_cull_dispatch, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.front_meshlet_cull_dispatch),
             "meshlet_front_meshlet_cull_dispatch",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &front_meshlet_cull_dispatch);
 
-        let back_meshlet_cull_count = get_or_create_buffer(
+        let (back_meshlet_cull_count, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.back_meshlet_cull_count),
             "meshlet_back_meshlet_cull_count",
             size_of::<u32>() as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_count_buffer(&render_queue, &back_meshlet_cull_count);
 
-        let back_meshlet_cull_dispatch = get_or_create_buffer(
+        let (back_meshlet_cull_dispatch, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.back_meshlet_cull_dispatch),
             "meshlet_back_meshlet_cull_dispatch",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(&render_queue, &back_meshlet_cull_dispatch);
 
-        let visibility_buffer_software_raster_indirect_args = get_or_create_buffer(
+        let (visibility_buffer_software_raster_indirect_args, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.visibility_buffer_software_raster_indirect_args),
             "meshlet_visibility_buffer_software_raster_indirect_args",
             size_of::<DispatchIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_dispatch_buffer(
             &render_queue,
             &visibility_buffer_software_raster_indirect_args,
         );
 
-        let visibility_buffer_hardware_raster_indirect_args = get_or_create_buffer(
+        let (visibility_buffer_hardware_raster_indirect_args, created) = get_or_create_buffer(
             &render_device,
             existing_resources.map(|res| &res.visibility_buffer_hardware_raster_indirect_args),
             "meshlet_visibility_buffer_hardware_raster_indirect_args",
             size_of::<DrawIndirectArgs>() as u64,
             BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
         );
+        bind_groups_dirty |= created;
         reset_hardware_raster_buffer(&render_queue, &visibility_buffer_hardware_raster_indirect_args);
 
-        let depth_pyramid = ViewDepthPyramid::new(
+        let depth_pyramid = if let Some(existing) = existing_same_size {
+            clone_view_depth_pyramid(&existing.depth_pyramid)
+        } else {
+            ViewDepthPyramid::new(
             &render_device,
             &mut texture_cache,
             &resource_manager.depth_pyramid_dummy_texture,
-            view.viewport.zw(),
+                view_size,
             "meshlet_depth_pyramid",
             "meshlet_depth_pyramid_texture_view",
-        );
+            )
+        };
 
         let previous_depth_pyramid =
             match resource_manager.previous_depth_pyramids.get(&view_entity) {
@@ -832,13 +882,26 @@ pub fn prepare_meshlet_per_frame_resources(
 
         let material_depth = TextureDescriptor {
             label: Some("meshlet_material_depth"),
-            size: view.viewport.zw().to_extents(),
+            size: view_size.to_extents(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Depth16Unorm,
             usage: TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+        };
+        let reused_material_depth = existing_same_size
+            .filter(|res| res.not_shadow_view)
+            .and_then(|res| res.material_depth.clone());
+        let material_depth = if not_shadow_view {
+            if let Some(texture) = reused_material_depth {
+                Some(texture)
+            } else {
+                bind_groups_dirty = true;
+                Some(texture_cache.get(&render_device, material_depth))
+            }
+        } else {
+            None
         };
 
         commands.entity(view_entity).insert(MeshletViewResources {
@@ -870,9 +933,9 @@ pub fn prepare_meshlet_per_frame_resources(
             visibility_buffer_hardware_raster_indirect_args,
             depth_pyramid,
             previous_depth_pyramid,
-            material_depth: not_shadow_view
-                .then(|| texture_cache.get(&render_device, material_depth)),
-            view_size: view.viewport.zw(),
+            material_depth,
+            view_size,
+            bind_groups_dirty,
             not_shadow_view,
         });
     }
@@ -882,7 +945,7 @@ pub fn prepare_meshlet_view_bind_groups(
     meshlet_mesh_manager: Res<MeshletMeshManager>,
     resource_manager: Res<ResourceManager>,
     instance_manager: Res<InstanceManager>,
-    views: Query<(Entity, &MeshletViewResources)>,
+    mut views: Query<(Entity, &mut MeshletViewResources, Option<&MeshletViewBindGroups>)>,
     view_uniforms: Res<ViewUniforms>,
     previous_view_uniforms: Res<PreviousViewUniforms>,
     render_device: Res<RenderDevice>,
@@ -896,8 +959,11 @@ pub fn prepare_meshlet_view_bind_groups(
         return;
     };
 
-    // TODO: Some of these bind groups can be reused across multiple views
-    for (view_entity, view_resources) in &views {
+    for (view_entity, mut view_resources, existing_bind_groups) in &mut views {
+        if !view_resources.bind_groups_dirty && existing_bind_groups.is_some() {
+            continue;
+        }
+
         let clear_visibility_buffer = render_device.create_bind_group(
             "meshlet_clear_visibility_buffer_bind_group",
             &pipeline_cache.get_bind_group_layout(if view_resources.not_shadow_view {
@@ -1315,5 +1381,7 @@ pub fn prepare_meshlet_view_bind_groups(
             remap_1d_to_2d_dispatch,
             fill_counts,
         });
+        view_resources.bind_groups_dirty = false;
     }
 }
+
