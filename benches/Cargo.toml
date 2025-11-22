@@ -18,6 +18,7 @@ bevy_app = { path = "../crates/bevy_app" }
 bevy_ecs = { path = "../crates/bevy_ecs", features = ["multi_threaded"] }
 bevy_math = { path = "../crates/bevy_math" }
 bevy_picking = { path = "../crates/bevy_picking", features = ["mesh_picking"] }
+bevy_pbr = { path = "../crates/bevy_pbr", features = ["meshlet_processor"] }
 bevy_reflect = { path = "../crates/bevy_reflect", features = ["functions"] }
 bevy_camera = { path = "../crates/bevy_camera" }
 bevy_mesh = { path = "../crates/bevy_mesh" }
@@ -101,4 +102,9 @@ harness = false
 [[bench]]
 name = "tasks"
 path = "benches/bevy_tasks/main.rs"
+harness = false
+
+[[bench]]
+name = "pbr"
+path = "benches/bevy_pbr/main.rs"
 harness = false
