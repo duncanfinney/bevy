@@ -1,4 +1,4 @@
-use std::{hint::black_box, sync::Arc};
+use std::hint::black_box;
 
 use benches::bench;
 use bevy_math::primitives::Sphere;
@@ -17,11 +17,11 @@ fn meshlet_from_mesh(c: &mut Criterion) {
     let mut group = c.benchmark_group(bench!("meshlet_from_mesh"));
 
     for &subdivisions in SUBDIVISIONS {
-        let mesh = Arc::new(build_icosphere(subdivisions));
-        group.bench_function(BenchmarkId::from_parameter(subdivisions), {
-            let mesh = Arc::clone(&mesh);
+        let mesh = build_icosphere(subdivisions);
+        group.bench_function(
+            BenchmarkId::from_parameter(subdivisions),
             move |b| {
-                let mesh_ref: &Mesh = mesh.as_ref();
+                let mesh_ref: &Mesh = &mesh;
                 b.iter(|| {
                     let meshlet = MeshletMesh::from_mesh(
                         black_box(mesh_ref),
@@ -30,8 +30,8 @@ fn meshlet_from_mesh(c: &mut Criterion) {
                     .expect("meshlet conversion");
                     black_box(meshlet);
                 });
-            }
-        });
+            },
+        );
     }
 
     group.finish();
